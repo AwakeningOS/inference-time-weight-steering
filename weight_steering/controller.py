@@ -25,6 +25,15 @@ class ControllerFeedback:
     def empty(cls, num_units: int = 420, decision: int = -1, device="cpu") -> "ControllerFeedback":
         return cls(t.zeros(num_units, FEEDBACK_DIM, device=device), decision=decision)
 
+    def clone(self) -> "ControllerFeedback":
+        return ControllerFeedback(
+            self.rows.detach().clone(),
+            last_val_delta=self.last_val_delta,
+            has_val_delta=self.has_val_delta,
+            written=self.written,
+            decision=self.decision,
+        )
+
     def observe(self, summary: t.Tensor, remaining_fraction: float, layout: BlockLayout) -> "ControllerObservation":
         applied = self.rows[:, 5]
         prev = float(applied.double().norm())
@@ -95,6 +104,13 @@ class ControllerMemory:
             t.zeros(num_units, LOCAL_DIM, device=device),
             t.zeros(GLOBAL_DIM, device=device),
             t.zeros(2 * num_units + 1, dtype=t.float64, device=device),
+        )
+
+    def clone(self) -> "ControllerMemory":
+        return ControllerMemory(
+            self.local.detach().clone(),
+            self.whole.detach().clone(),
+            self.temp.detach().clone(),
         )
 
 
@@ -185,7 +201,7 @@ def _zero_init(layer: nn.Linear) -> nn.Linear:
 
 
 class WeightController(nn.Module):
-    """Recurrent cross-block weight controller + 288-parameter shared rank-1 local update network."""
+    """Recurrent cross-block weight controller + 288-parameter shared elementwise local update network."""
 
     def __init__(
         self,

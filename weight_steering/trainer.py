@@ -9,7 +9,14 @@ from typing import Sequence
 
 import torch as t
 
-from .controller import ControllerFeedback, ControllerMemory, ValueBaseline, WeightController
+from .controller import (
+    ActionDistribution,
+    ControllerFeedback,
+    ControllerMemory,
+    GaussianHead,
+    ValueBaseline,
+    WeightController,
+)
 from .fused_triton import can_use_triton, fused_imitation_step
 from .host import HostModel
 from .mechanics import (
@@ -56,7 +63,12 @@ class ImitationTrainer:
 
     def __init__(self, host: HostModel, controller: WeightController, lr: float = 1e-3):
         self.host = host.eval()
+        for group in self.host.groups():
+            for m in group:
+                m.weight.requires_grad_(True)
         self.controller = controller
+        for p in self.controller.parameters():
+            p.requires_grad_(True)
         self.dir_opt = t.optim.Adam(controller.direction_params(), lr=lr, foreach=False)
         self.amp_opt = t.optim.Adam(controller.gain.parameters(), lr=lr, foreach=False)
 
@@ -86,6 +98,9 @@ def calibrate_block_gains(
 ) -> dict:
     """Stage 1b (part 1): Calibrates the 564 block-gain parameters (c_base and gain head)."""
     host.eval()
+    for group in host.groups():
+        for m in group:
+            m.weight.requires_grad_(True)
     controller.requires_grad_(False)
     params = [controller.c_base, controller.gain.weight]
     opt = t.optim.Adam([dict(params=[controller.c_base], lr=0.02), dict(params=[controller.gain.weight], lr=2e-4)])
@@ -175,6 +190,7 @@ def run_four_set_chain(
     for ep_i, ep in enumerate(episodes):
         base_ce = float(baseline_ref.loss(ep.evaluation)[0])
         steered_ce = None
+        ep_turns = []
         try:
             for step_j in range(STEPS_PER_SET):
                 _, senses = workspace.body.loss(ep.warmup[step_j], capture=True)
@@ -186,12 +202,18 @@ def run_four_set_chain(
                 )
                 centered_sample = (sample[0], sample[1] - sample[1].mean(), sample[2])
                 fb, _ = workspace.step(phi, dist, sample, senses, anchor_batch, ep.validation[step_j], rho_unit)
-                turns.append((ep_i, obs, centered_sample))
+                ep_turns.append((ep_i, obs, centered_sample))
                 mem = nxt_mem
             steered_ce = float(workspace.body.loss(ep.evaluation)[0])
+            turns.extend(ep_turns)
+            utilities.append(bounded_gain(base_ce, steered_ce))
         except FloatingPointError:
-            steered_ce = None
-        utilities.append(bounded_gain(base_ce, steered_ce))
+            turns.extend(ep_turns)
+            for rem_ep in episodes[ep_i:]:
+                rem_base = float(baseline_ref.loss(rem_ep.evaluation)[0])
+                utilities.append(bounded_gain(rem_base, None))
+            workspace.reset()
+            break
     u_t = t.tensor(utilities, dtype=t.float64)
     returns = u_t.flip(0).cumsum(0).flip(0) / len(u_t)
     return dict(phi=phi, turns=turns, returns=returns, J=float(returns[0]))
@@ -207,11 +229,10 @@ def calibrate_step_scale(
 ) -> tuple[float, dict]:
     """Stage 1b (part 2): Selects base step scale rho_unit maximizing deterministic 4-set utility."""
     workspace = SteeringWorkspace(host)
-    ref = workspace.body  # checked after reset
     scores = {}
     for rho in candidates:
         vals = []
-        for idx, ch in enumerate(chains):
+        for ch in chains:
             workspace.reset()
             base_ces = [float(workspace.body.loss(ep.evaluation)[0]) for ep in ch]
             phi = controller.law().draw(None, True)
@@ -233,10 +254,34 @@ def calibrate_step_scale(
     return best_rho, scores
 
 
+def _divergence(
+    old_law: GaussianHead,
+    old_dists: Sequence[ActionDistribution],
+    new_law: GaussianHead,
+    new_dists: Sequence[ActionDistribution],
+    gated: bool = False,
+) -> t.Tensor:
+    law_kl = old_law.kl(new_law)
+    if old_dists:
+        terms = t.stack([od.kl(nd, gated=gated) for od, nd in zip(old_dists, new_dists, strict=True)]).sum(0)
+    else:
+        terms = law_kl.new_zeros(4)
+    return t.cat((terms, law_kl.reshape(1)))
+
+
 class ClosedLoopRLTrainer:
     """Stage 2: Closed-loop policy gradient optimization with hierarchical KL trust-region backtracking."""
 
-    def __init__(self, host: HostModel, controller: WeightController, rho_unit: float, seed: int = 20260907):
+    def __init__(
+        self,
+        host: HostModel,
+        controller: WeightController,
+        rho_unit: float,
+        seed: int = 20260907,
+        kl_limit: float = 0.45,
+        halvings: int = 12,
+        gated: bool = False,
+    ):
         self.host = host.eval().requires_grad_(False)
         self.controller = controller.requires_grad_(True)
         self.value = ValueBaseline().to(next(controller.parameters()).device)
@@ -244,6 +289,9 @@ class ClosedLoopRLTrainer:
         self.baseline_ref = deepcopy(self.workspace.body).eval().requires_grad_(False)
         self.rho_unit = rho_unit
         self.seed = seed
+        self.kl_limit = kl_limit
+        self.halvings = halvings
+        self.gated = gated
 
         core_modules = (
             controller.enc,
@@ -256,23 +304,25 @@ class ClosedLoopRLTrainer:
             controller.whole_mem,
         )
         head_modules = (controller.hist, controller.ctx_enc, controller.intent)
-        self.actor_opt = t.optim.Adam(
-            [
-                dict(params=[p for m in core_modules for p in m.parameters()], lr=1e-5),
-                dict(params=[p for m in head_modules for p in m.parameters()], lr=3e-5),
-                dict(params=list(controller.absolute.parameters()), lr=3e-3),
-                dict(params=list(controller.kind.parameters()), lr=1e-3),
-                dict(params=[controller.c_base], lr=1e-4),
-                dict(params=[controller.phi], lr=3e-4),
-                dict(params=[controller.temperature], lr=2e-4),
-                dict(params=[controller.log_law], lr=1e-3),
-            ],
-            foreach=False,
-        )
+        actor_groups = [
+            dict(name="core", params=[p for m in core_modules for p in m.parameters()], lr=1e-5),
+            dict(name="heads", params=[p for m in head_modules for p in m.parameters()], lr=3e-5),
+            dict(name="absolute", params=list(controller.absolute.parameters()), lr=3e-3),
+            dict(name="kind", params=list(controller.kind.parameters()), lr=1e-3),
+            dict(name="c_base", params=[controller.c_base], lr=1e-4),
+            dict(name="phi", params=[controller.phi], lr=3e-4),
+            dict(name="temperature", params=[controller.temperature], lr=2e-4),
+            dict(name="log_law", params=[controller.log_law], lr=1e-3),
+        ]
+        all_ids = [id(p) for g in actor_groups for p in g["params"]]
+        if len(set(all_ids)) != len(all_ids) or set(all_ids) != {id(p) for p in controller.parameters()}:
+            raise RuntimeError("Missing or duplicate controller parameters in RL optimizer partition.")
+
+        self.actor_opt = t.optim.Adam(actor_groups, foreach=False)
         self.critic_opt = t.optim.Adam(
             [
-                dict(params=list(self.value.step.parameters()), lr=3e-5),
-                dict(params=[self.value.start], lr=3e-4),
+                dict(name="value_step", params=list(self.value.step.parameters()), lr=3e-5),
+                dict(name="value_start", params=[self.value.start], lr=3e-4),
             ],
             foreach=False,
         )
@@ -284,6 +334,111 @@ class ClosedLoopRLTrainer:
             dist, mem = self.controller.plan(obs, mem)
             dists.append(dist)
         return self.controller.law(), dists
+
+    @t.no_grad()
+    def _hierarchical_backtrack(
+        self,
+        old_law: GaussianHead,
+        old_dists: list[ActionDistribution],
+        trace: dict,
+    ) -> dict:
+        """Matches paper Stage-2 trust region: backtrack shared representation/direction/law groups first,
+        then step-scale (`absolute`) and gate (`kind`) heads independently, resetting Adam state if a block hits 0."""
+        params_by_group = {g["name"]: g["params"] for g in self.actor_opt.param_groups}
+        all_params = list(self.controller.parameters())
+        start = {p: p.detach().clone() for p in all_params}
+        saved_opt_state = deepcopy(self.actor_opt.state_dict())
+
+        self.actor_opt.step()
+        end = {p: p.detach().clone() for p in all_params}
+
+        def assign(keys: Sequence[str], f: float) -> None:
+            for k in keys:
+                for p in params_by_group[k]:
+                    if f == 0.0:
+                        p.copy_(start[p])
+                    elif f == 1.0:
+                        p.copy_(end[p])
+                    else:
+                        p.copy_(t.lerp(start[p], end[p], f))
+
+        def split_kl(q: t.Tensor) -> t.Tensor:
+            return t.stack((q[0] + q[1] + q[4], q[2], q[3]))
+
+        def check_kl(q: t.Tensor) -> bool:
+            bounds = q.new_tensor([self.kl_limit, 0.05, 0.05])
+            return bool(t.isfinite(q).all() and q.min() >= -1e-8 and (split_kl(q) <= bounds).all())
+
+        def rollback_opt_state(keys: Sequence[str]) -> None:
+            for k in keys:
+                for p in params_by_group[k]:
+                    self.actor_opt.state.pop(p, None)
+            now = self.actor_opt.state_dict()
+            for g in now["param_groups"]:
+                if g["name"] in keys:
+                    for pid in g["params"]:
+                        if pid in saved_opt_state["state"]:
+                            now["state"][pid] = saved_opt_state["state"][pid]
+            self.actor_opt.load_state_dict(now)
+
+        core_keys = [k for k in params_by_group if k not in ("absolute", "kind")]
+        assign(["absolute", "kind"], 0.0)
+        fractions: dict[str, float] = {}
+        proposal_dists: list[ActionDistribution] = []
+        q = old_law.mu.new_zeros(5)
+
+        schedule = [2.0 ** (-j) for j in range(self.halvings + 1)] + [0.0]
+        for block, keys in (("core", core_keys), ("absolute", ["absolute"]), ("kind", ["kind"])):
+            if block == "kind" and not self.gated:
+                fractions[block] = 0.0
+                rollback_opt_state(keys)
+                continue
+            accepted = 0.0
+            for f in schedule:
+                assign(keys, f)
+                try:
+                    if block == "core":
+                        prop_law, proposal_dists = self._replay(trace)
+                        q = _divergence(old_law, old_dists, prop_law, proposal_dists, gated=self.gated)
+                    elif block == "absolute":
+                        q = q.clone()
+                        s = [
+                            od.r.kl(GaussianHead(self.controller.absolute(nd.value_input), nd.r.log))
+                            * (od.logits.softmax(0)[0] if self.gated else 1.0)
+                            for od, nd in zip(old_dists, proposal_dists, strict=True)
+                        ]
+                        q[2] = t.stack(s).sum() if s else q.new_zeros(())
+                    else:
+                        q = q.clone()
+                        s = [
+                            od.logits.softmax(0)
+                            @ (od.logits.log_softmax(0) - self.controller.kind(nd.value_input).double().log_softmax(0))
+                            for od, nd in zip(old_dists, proposal_dists, strict=True)
+                        ]
+                        q[3] = t.stack(s).sum() if s else q.new_zeros(())
+                    if check_kl(q):
+                        accepted = f
+                        break
+                except FloatingPointError:
+                    continue
+            else:
+                raise ArithmeticError(f"KL trust-region backtracking failed even at 0.0 for block '{block}'.")
+
+            fractions[block] = accepted
+            if accepted == 0.0:
+                rollback_opt_state(keys)
+
+        final_law, final_dists = self._replay(trace)
+        actual = _divergence(old_law, old_dists, final_law, final_dists, gated=self.gated)
+        if not (check_kl(actual) and t.allclose(q, actual, atol=1e-9, rtol=1e-7)):
+            raise RuntimeError("Trust-region replay divergence mismatch.")
+        self.critic_opt.step()
+        return dict(
+            kl=float(actual.sum()),
+            fractions=fractions,
+            accepted_scale=fractions["core"],
+            rho_scale=fractions["absolute"],
+        )
 
     def step(self, episodes: Sequence[EpisodeSplit], anchor_batch: tuple[t.Tensor, t.Tensor], step_idx: int) -> dict:
         trace = run_four_set_chain(
@@ -300,6 +455,10 @@ class ClosedLoopRLTrainer:
         self.actor_opt.zero_grad(set_to_none=True)
         self.critic_opt.zero_grad(set_to_none=True)
 
+        with t.no_grad():
+            old_law, old_dists = self._replay(trace)
+            old_law = GaussianHead(old_law.mu.detach().clone(), old_law.log.detach().clone())
+
         law_dist, dists = self._replay(trace)
         ret = trace["returns"].to(self.value.start.device)
         adv0 = ret[0] - self.value.start
@@ -307,55 +466,22 @@ class ClosedLoopRLTrainer:
         critic_terms = [adv0.square()]
         for (ep_i, _, sample), d in zip(trace["turns"], dists, strict=True):
             err = ret[ep_i] - self.value(d.value_input)
-            actor_loss = actor_loss - err.detach() * d.logprob(0, sample, gated=False)
+            actor_loss = actor_loss - err.detach() * d.logprob(0, sample, gated=self.gated)
             critic_terms.append(err.square())
 
-        # Variance KL regularizer
         def scale_kl(log, log_init):
             z = 2 * (log_init - log)
             return 0.5 * (z.expm1() - z)
 
         reg_terms = [scale_kl(self.controller.log_law.double(), self.controller.base_law_log).mean()]
-        for i, base_log in enumerate(self.controller.base_sd.log()):
-            logs = t.stack([d.groups()[i].log for d in dists])
-            reg_terms.append(scale_kl(logs, base_log).mean())
+        if dists:
+            for i, base_log in enumerate(self.controller.base_sd.log()):
+                logs = t.stack([d.groups()[i].log for d in dists])
+                reg_terms.append(scale_kl(logs, base_log).mean())
         actor_loss = actor_loss + 1e-3 * t.stack(reg_terms).mean()
         critic_loss = t.stack(critic_terms).mean()
 
-        before_state = {k: v.detach().clone() for k, v in self.controller.state_dict().items()}
-        actor_state = deepcopy(self.actor_opt.state_dict())
-        with t.no_grad():
-            old_law, old_dists = self._replay(trace)
-
         actor_loss.backward()
         critic_loss.backward()
-        self.actor_opt.step()
-        self.critic_opt.step()
-
-        # Hierarchical KL trust-region backtracking
-        proposal = {k: v.detach().clone() for k, v in self.controller.state_dict().items()}
-        accepted_scale = 0.0
-        with t.no_grad():
-            for h in range(13):
-                scale = 0.5**h
-                if h > 0:
-                    blended = {
-                        k: (before_state[k].double() + scale * (proposal[k].double() - before_state[k].double())).to(
-                            proposal[k].dtype
-                        )
-                        for k in before_state
-                    }
-                    self.controller.load_state_dict(blended)
-                new_law, new_dists = self._replay(trace)
-                kl_law = old_law.kl(new_law)
-                kl_steps = t.stack([od.kl(nd, gated=False) for od, nd in zip(old_dists, new_dists)]).sum(0)
-                main_kl = float(kl_steps[0] + kl_steps[1] + kl_law)
-                rho_kl = float(kl_steps[2])
-                if main_kl <= 0.45 and rho_kl <= 0.05:
-                    accepted_scale = scale
-                    break
-            else:
-                self.controller.load_state_dict(before_state)
-                self.actor_opt.load_state_dict(actor_state)
-
-        return dict(J=trace["J"], accepted_scale=accepted_scale)
+        trust_info = self._hierarchical_backtrack(old_law, old_dists, trace)
+        return dict(J=trace["J"], **trust_info)

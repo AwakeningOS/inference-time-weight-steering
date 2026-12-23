@@ -1,15 +1,16 @@
 """High-level SteeredLM harness API: warm-up steering, inference, loss scoring, and exact reset."""
 
 from dataclasses import dataclass
+import hashlib
 import json
+import os
 from pathlib import Path
-from typing import Sequence
+from typing import Literal, Sequence
 import warnings
 
-from huggingface_hub import hf_hub_download
+from huggingface_hub import snapshot_download
 from safetensors.torch import load_file as load_safetensors
 import torch as t
-import torch.nn.functional as F
 from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
 
 from .controller import ControllerFeedback, ControllerMemory, WeightController
@@ -20,6 +21,7 @@ from .mechanics import BlockGeometry, compute_motion, expand_local_law, norm2, s
 DEFAULT_REPO_ID = "AwakeningOS/inference-time-weight-steering"
 STEPS_PER_SET = 8
 RECOMMENDED_MAX_SETS = 3
+TruncationMode = Literal["error", "left", "right"]
 
 DEFAULT_ANCHOR_TEXT = (
     "In an isolated physical system, conservation laws constrain how energy and momentum "
@@ -41,9 +43,49 @@ class SteeringResult:
     validation_loss_deltas: list[float]
 
 
+def configure_deterministic_runtime(seed: int | None = None, *, warn_only: bool = False) -> None:
+    """Configures PyTorch/CUDA backends (TF32 off, math SDPA only, deterministic ops) to match paper evaluation."""
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    if t.cuda.is_available():
+        t.backends.cuda.matmul.allow_tf32 = False
+        t.backends.cudnn.allow_tf32 = False
+        for name in ("flash", "mem_efficient", "cudnn"):
+            fn = getattr(t.backends.cuda, f"enable_{name}_sdp", None)
+            if fn is not None:
+                fn(False)
+        enable_math = getattr(t.backends.cuda, "enable_math_sdp", None)
+        if enable_math is not None:
+            enable_math(True)
+    t.use_deterministic_algorithms(True, warn_only=warn_only)
+    if seed is not None:
+        t.manual_seed(seed)
+        if t.cuda.is_available():
+            t.cuda.manual_seed_all(seed)
+
+
 def _check_finite(x: t.Tensor, label: str) -> None:
     if not t.isfinite(x).all():
         raise FloatingPointError(f"Non-finite tensor detected in {label}.")
+
+
+def _is_tensor_pair(obj: object) -> bool:
+    return (
+        isinstance(obj, tuple)
+        and len(obj) == 2
+        and isinstance(obj[0], t.Tensor)
+        and isinstance(obj[1], t.Tensor)
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _round_bf16_copy(host: HostModel) -> HostModel:
@@ -56,7 +98,7 @@ def _round_bf16_copy(host: HostModel) -> HostModel:
 
 
 class SteeringWorkspace:
-    """Dual-buffer FP32 master + BF16-rounded live workspace with bit-exact reset to W_0."""
+    """Dual-buffer FP32 master + BF16-rounded live workspace with bit-exact reset to initial inference state."""
 
     @t.no_grad()
     def __init__(self, baseline_host: HostModel, use_triton: bool = True):
@@ -66,7 +108,7 @@ class SteeringWorkspace:
         self.body = _round_bf16_copy(baseline_host)
         self.original = baseline_host.proj
         self.master = [t.empty_like(w) for w in self.original]
-        self.history = [t.empty_like(w) for w in self.original]
+        self.history = [t.zeros_like(w) for w in self.original]
         self.live = self.body.proj
         for projections, group in zip(self.live, self.body.groups(), strict=True):
             for matrix, layer in zip(projections, group, strict=True):
@@ -78,10 +120,30 @@ class SteeringWorkspace:
 
     @t.no_grad()
     def reset(self) -> None:
-        for dst, src, live in zip(self.master, self.original, self.live, strict=True):
+        for dst, src, live, hist in zip(self.master, self.original, self.live, self.history, strict=True):
             dst.copy_(src)
             live.copy_(src.bfloat16())
+            hist.zero_()
         self.previous = None
+
+    @t.no_grad()
+    def snapshot(self) -> dict:
+        return dict(
+            master=[w.detach().clone() for w in self.master],
+            live=[w.detach().clone() for w in self.live],
+            history=[w.detach().clone() for w in self.history],
+            has_previous=self.previous is not None,
+        )
+
+    @t.no_grad()
+    def restore(self, snap: dict) -> None:
+        for dst, src in zip(self.master, snap["master"], strict=True):
+            dst.copy_(src)
+        for dst, src in zip(self.live, snap["live"], strict=True):
+            dst.copy_(src)
+        for dst, src in zip(self.history, snap["history"], strict=True):
+            dst.copy_(src)
+        self.previous = self.history if snap["has_previous"] else None
 
     @t.no_grad()
     def is_baseline_exact(self) -> bool:
@@ -214,9 +276,11 @@ class SteeredLM:
 
     Typical usage:
         lm = SteeredLM.from_pretrained("AwakeningOS/inference-time-weight-steering")
-        lm.steer(warmup_passages, sets=2)   # 1-3 warm-up sets before target inference
-        out = lm.generate("Question: ...")  # normal inference on steered weights
-        lm.reset()                          # instant 100% bit-exact restoration to W_0
+        try:
+            lm.steer(warmup_passages, sets=1, validation_texts=val_passages)
+            out = lm.generate("Question: ...")
+        finally:
+            lm.reset()  # restores initial inference state bit-for-bit
     """
 
     def __init__(
@@ -228,17 +292,19 @@ class SteeredLM:
         rho_unit: float = 0.0015,
         use_triton: bool = True,
         default_anchor_batch: tuple[t.Tensor, t.Tensor] | None = None,
+        variant: str = "custom",
     ):
         self.device = next(baseline_host.parameters()).device
         self.baseline_host = baseline_host.eval().requires_grad_(False)
         self.controller = controller.to(self.device).eval().requires_grad_(False)
         self.tokenizer = tokenizer
         self.rho_unit = float(rho_unit)
+        self.variant = str(variant)
         self.workspace = SteeringWorkspace(self.baseline_host, use_triton=use_triton)
         self._default_anchor = (
             self.encode_batch([DEFAULT_ANCHOR_TEXT])
             if default_anchor_batch is None
-            else (default_anchor_batch[0].to(self.device), default_anchor_batch[1].to(self.device))
+            else self._validate_token_batch(default_anchor_batch, "default_anchor_batch")
         )
         self.cumulative_sets = 0
         self._memory = ControllerMemory.zero(self.workspace.layout.num_units, self.device)
@@ -250,59 +316,93 @@ class SteeredLM:
         repo_or_path: str | Path = DEFAULT_REPO_ID,
         *,
         variant: str = "posthoc_rl",
+        revision: str | None = None,
+        base_revision: str | None = None,
+        verify_sha256: bool = True,
+        deterministic: bool = False,
         device: str | t.device | None = None,
         use_triton: bool = True,
     ) -> "SteeredLM":
         """Loads the frozen base LM, tokenizer, and trained external controller from Hugging Face or local disk."""
+        if deterministic:
+            configure_deterministic_runtime()
         if device is None:
             device = "cuda" if t.cuda.is_available() else "cpu"
         device = t.device(device)
 
-        local_dir = Path(repo_or_path)
-        if local_dir.exists():
-            meta_path = local_dir / "controllers" / "controllers.json"
-            ctrl_meta = json.loads(meta_path.read_text())
-            if variant == "posthoc_rl" and variant not in ctrl_meta["variants"]:
-                variant = ctrl_meta.get("default_variant", next(iter(ctrl_meta["variants"])))
-            if variant not in ctrl_meta["variants"]:
-                raise ValueError(f"Unknown variant '{variant}'. Available: {list(ctrl_meta['variants'])}")
-            v_info = ctrl_meta["variants"][variant]
-            ctrl_path = local_dir / v_info["file"]
-            anchor_file = ctrl_meta.get("anchor_file")
-            anchor_path = (local_dir / anchor_file) if anchor_file and (local_dir / anchor_file).exists() else None
-
-            if (local_dir / "model.safetensors").exists():
-                config_path = local_dir / "config.json"
-                model_path = local_dir / "model.safetensors"
-                tok_source = str(local_dir)
-            elif "base_model" in ctrl_meta:
-                base_ref = Path(ctrl_meta["base_model"])
-                if base_ref.exists():
-                    config_path = base_ref / "config.json"
-                    model_path = base_ref / "model.safetensors"
-                    tok_source = str(base_ref)
-                else:
-                    base_id = str(ctrl_meta["base_model"])
-                    config_path = Path(hf_hub_download(base_id, "config.json"))
-                    model_path = Path(hf_hub_download(base_id, "model.safetensors"))
-                    tok_source = base_id
-            else:
-                raise FileNotFoundError(f"No model.safetensors or base_model reference found in {local_dir}")
+        candidate_dir = Path(repo_or_path)
+        if candidate_dir.exists():
+            local_dir = candidate_dir
         else:
-            repo_id = str(repo_or_path)
-            config_path = Path(hf_hub_download(repo_id, "config.json"))
-            model_path = Path(hf_hub_download(repo_id, "model.safetensors"))
-            meta_path = Path(hf_hub_download(repo_id, "controllers/controllers.json"))
-            tok_source = repo_id
-            ctrl_meta = json.loads(meta_path.read_text())
-            if variant not in ctrl_meta["variants"]:
-                raise ValueError(f"Unknown variant '{variant}'. Available: {list(ctrl_meta['variants'])}")
-            v_info = ctrl_meta["variants"][variant]
-            ctrl_path = Path(hf_hub_download(repo_id, v_info["file"]))
-            anchor_file = ctrl_meta.get("anchor_file")
-            anchor_path = Path(hf_hub_download(repo_id, anchor_file)) if anchor_file else None
+            local_dir = Path(
+                snapshot_download(
+                    repo_id=str(repo_or_path),
+                    revision=revision,
+                    allow_patterns=[
+                        "*.json",
+                        "model.safetensors",
+                        "controllers/controllers.json",
+                        "controllers/*.safetensors",
+                    ],
+                )
+            )
 
-        tokenizer = AutoTokenizer.from_pretrained(tok_source)
+        meta_path = local_dir / "controllers" / "controllers.json"
+        ctrl_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if variant == "posthoc_rl" and variant not in ctrl_meta["variants"]:
+            variant = ctrl_meta.get("default_variant", next(iter(ctrl_meta["variants"])))
+        if variant not in ctrl_meta["variants"]:
+            raise ValueError(f"Unknown variant '{variant}'. Available: {list(ctrl_meta['variants'])}")
+        v_info = ctrl_meta["variants"][variant]
+        ctrl_path = local_dir / v_info["file"]
+        if not ctrl_path.exists():
+            raise FileNotFoundError(f"Controller checkpoint not found: {ctrl_path}")
+
+        if verify_sha256:
+            expected_sha = str(v_info.get("sha256", "")).strip()
+            if not expected_sha:
+                raise ValueError(
+                    f"Missing 'sha256' checksum for controller variant '{variant}' in {meta_path} "
+                    "(pass verify_sha256=False only when loading unverified local checkpoints)."
+                )
+            actual_sha = _sha256_file(ctrl_path)
+            if actual_sha.lower() != expected_sha.lower():
+                raise ValueError(
+                    f"SHA-256 mismatch for controller '{variant}' ({ctrl_path}): "
+                    f"expected {expected_sha}, got {actual_sha}"
+                )
+
+        anchor_file = ctrl_meta.get("anchor_file")
+        anchor_path = (local_dir / anchor_file) if anchor_file and (local_dir / anchor_file).exists() else None
+
+        if (local_dir / "model.safetensors").exists():
+            base_dir = local_dir
+        elif "base_model" in ctrl_meta:
+            base_ref = Path(ctrl_meta["base_model"])
+            if base_ref.exists():
+                base_dir = base_ref
+            else:
+                resolved_base_rev = ctrl_meta.get("base_revision", base_revision)
+                base_dir = Path(
+                    snapshot_download(
+                        repo_id=str(ctrl_meta["base_model"]),
+                        revision=resolved_base_rev,
+                        allow_patterns=["*.json", "model.safetensors", "controllers/anchor_tokens.safetensors"],
+                    )
+                )
+            if anchor_file and anchor_path is None and (base_dir / anchor_file).exists():
+                anchor_path = base_dir / anchor_file
+        else:
+            raise FileNotFoundError(f"No model.safetensors or base_model reference found in {local_dir}")
+
+        if anchor_file and anchor_path is None:
+            raise FileNotFoundError(
+                f"Anchor file '{anchor_file}' specified in {meta_path} was not found in {local_dir} or {base_dir}."
+            )
+
+        config_path = base_dir / "config.json"
+        model_path = base_dir / "model.safetensors"
+        tokenizer = AutoTokenizer.from_pretrained(str(base_dir))
         cfg = LlamaConfig.from_json_file(str(config_path))
         host = HostModel.from_config(cfg)
         lm_state = load_safetensors(str(model_path), device="cpu")
@@ -314,6 +414,13 @@ class SteeredLM:
         controller = WeightController(host.layout)
         ctrl_state = load_safetensors(str(ctrl_path), device="cpu")
         controller.load_state_dict(ctrl_state, strict=True)
+        if "num_parameters" in v_info:
+            actual_params = sum(p.numel() for p in controller.parameters())
+            if actual_params != int(v_info["num_parameters"]):
+                raise ValueError(
+                    f"Controller parameter count mismatch for '{variant}': "
+                    f"expected {v_info['num_parameters']}, got {actual_params}"
+                )
 
         anchor_batch = None
         if anchor_path is not None:
@@ -327,6 +434,7 @@ class SteeredLM:
             rho_unit=float(v_info["rho_unit"]),
             use_triton=use_triton,
             default_anchor_batch=anchor_batch,
+            variant=variant,
         )
 
     @property
@@ -334,20 +442,69 @@ class SteeredLM:
         """Returns the active (currently steered or baseline) LlamaForCausalLM instance."""
         return self.workspace.body.llm
 
-    def encode_sequence(self, text: str) -> list[int]:
+    def _validate_token_batch(self, batch: tuple[t.Tensor, t.Tensor], label: str) -> tuple[t.Tensor, t.Tensor]:
+        if not _is_tensor_pair(batch):
+            raise TypeError(f"`{label}` must be a 2-tuple of torch.Tensor (input_ids, labels).")
+        x, y = batch
+        if x.ndim != 2 or y.ndim != 2 or x.shape != y.shape:
+            raise ValueError(f"`{label}` tensors must be 2D with identical shape, got {x.shape} vs {y.shape}.")
+        if x.dtype not in (t.int64, t.int32) or y.dtype not in (t.int64, t.int32):
+            raise TypeError(f"`{label}` tensors must have integer token ID dtype, got {x.dtype} and {y.dtype}.")
+        if x.shape[0] < 1 or not (1 <= x.shape[1] <= self.baseline_host.max_positions):
+            raise ValueError(
+                f"`{label}` sequence length {x.shape[1]} must be within [1, {self.baseline_host.max_positions}]."
+            )
+        vocab_size = int(self.baseline_host.llm.config.vocab_size)
+        if bool((x < 0).any() or (x >= vocab_size).any()):
+            raise ValueError(f"`{label}` input_ids out of vocabulary range [0, {vocab_size}).")
+        valid = y != -100
+        if not bool(valid.any()):
+            raise ValueError(f"`{label}` contains no valid prediction targets (all labels are -100).")
+        if bool((y[valid] < 0).any() or (y[valid] >= vocab_size).any()):
+            raise ValueError(f"`{label}` target labels out of vocabulary range [0, {vocab_size}).")
+        return x.to(device=self.device, dtype=t.long), y.to(device=self.device, dtype=t.long)
+
+    def encode_sequence(self, text: str, *, truncation: TruncationMode = "right") -> list[int]:
+        if not isinstance(text, str):
+            raise TypeError(f"Expected text string, got {type(text).__name__}.")
+        if truncation not in ("error", "left", "right"):
+            raise ValueError(f"Invalid truncation mode '{truncation}'. Expected 'error', 'left', or 'right'.")
         bos = self.tokenizer.bos_token_id if self.tokenizer.bos_token_id is not None else 1
         eos = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 2
         ids = self.tokenizer.encode(text, add_special_tokens=False)
         max_payload = self.baseline_host.max_positions - 2
         if not ids:
             raise ValueError("Cannot encode an empty text string.")
-        ids = ids[:max_payload]
+        if len(ids) > max_payload:
+            if truncation == "error":
+                raise ValueError(
+                    f"Encoded text length ({len(ids)} tokens) exceeds max_positions - 2 ({max_payload})."
+                )
+            warnings.warn(
+                f"Text of {len(ids)} tokens exceeds {max_payload} tokens; applying {truncation} truncation.",
+                UserWarning,
+                stacklevel=3,
+            )
+            ids = ids[-max_payload:] if truncation == "left" else ids[:max_payload]
         return [bos, *ids, eos]
 
-    def encode_batch(self, texts: Sequence[str]) -> tuple[t.Tensor, t.Tensor]:
+    def encode_batch(
+        self,
+        texts: str | Sequence[str],
+        *,
+        truncation: TruncationMode = "right",
+    ) -> tuple[t.Tensor, t.Tensor]:
         if isinstance(texts, str):
             texts = [texts]
-        seqs = [self.encode_sequence(s) for s in texts]
+        elif isinstance(texts, Sequence):
+            texts = list(texts)
+        else:
+            raise TypeError(f"Expected str or Sequence[str], got {type(texts).__name__}.")
+        if not texts:
+            raise ValueError("Text batch cannot be empty.")
+        if not all(isinstance(s, str) for s in texts):
+            raise TypeError("All elements passed to encode_batch() must be strings.")
+        seqs = [self.encode_sequence(s, truncation=truncation) for s in texts]
         pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 3
         max_len = max(len(s) - 1 for s in seqs)
         x = t.full((len(seqs), max_len), pad_id, dtype=t.long)
@@ -358,35 +515,66 @@ class SteeredLM:
             y[i, :n] = t.tensor(s[1:], dtype=t.long)
         return x.to(self.device), y.to(self.device)
 
-    def _prepare_step_batches(self, items: Sequence[str | tuple[t.Tensor, t.Tensor]], total_steps: int):
-        if isinstance(items, str):
-            items = [items]
-        if not items:
-            raise ValueError("Warm-up input list cannot be empty.")
-        batches = []
-        for idx in range(total_steps):
-            item = items[idx % len(items)]
-            if isinstance(item, tuple):
-                batches.append((item[0].to(self.device), item[1].to(self.device)))
+    def _prepare_step_batches(
+        self,
+        items: str | tuple[t.Tensor, t.Tensor] | Sequence[str | tuple[t.Tensor, t.Tensor]],
+        total_steps: int,
+        label: str,
+    ) -> list[tuple[t.Tensor, t.Tensor]]:
+        if isinstance(items, str) or _is_tensor_pair(items):
+            items_list = [items]
+        elif isinstance(items, Sequence):
+            items_list = list(items)
+        else:
+            raise TypeError(f"`{label}` must be a string, (x, y) tensor pair, or sequence thereof.")
+        if not items_list:
+            raise ValueError(f"`{label}` cannot be empty.")
+
+        validated_unique: list[tuple[t.Tensor, t.Tensor]] = []
+        limit = min(len(items_list), total_steps)
+        for idx in range(limit):
+            item = items_list[idx]
+            if _is_tensor_pair(item):
+                validated_unique.append(self._validate_token_batch(item, f"{label}[{idx}]"))
+            elif isinstance(item, str):
+                validated_unique.append(self.encode_batch([item]))
             else:
-                batches.append(self.encode_batch([item]))
-        return batches
+                raise TypeError(
+                    f"`{label}[{idx}]` must be a string or a 2-tuple of torch.Tensor, got {type(item).__name__}."
+                )
+        return [validated_unique[idx % len(validated_unique)] for idx in range(total_steps)]
 
     @t.no_grad()
     def steer(
         self,
-        warmup_texts: Sequence[str | tuple[t.Tensor, t.Tensor]],
+        warmup_texts: str | tuple[t.Tensor, t.Tensor] | Sequence[str | tuple[t.Tensor, t.Tensor]],
         *,
         sets: int = 1,
-        validation_texts: Sequence[str | tuple[t.Tensor, t.Tensor]] | None = None,
+        validation_texts: str | tuple[t.Tensor, t.Tensor] | Sequence[str | tuple[t.Tensor, t.Tensor]] | None = None,
         anchor_batch: tuple[t.Tensor, t.Tensor] | None = None,
     ) -> SteeringResult:
         """Runs `sets` pre-inference warm-up sets (8 forward-only weight updates per set).
 
-        Recommended dose: 1 to 3 sets followed by target inference and `reset()`.
+        Transactional guarantee: all input batches are validated upfront, and if any runtime or numerical
+        exception occurs mid-update, weights, controller memory, feedback, and `cumulative_sets` are rolled
+        back bit-for-bit to their exact state prior to calling `steer()`.
         """
         if sets < 1:
             raise ValueError("`sets` must be >= 1.")
+        total_steps = sets * STEPS_PER_SET
+        warm_batches = self._prepare_step_batches(warmup_texts, total_steps, "warmup_texts")
+        if validation_texts is not None:
+            val_batches = self._prepare_step_batches(validation_texts, total_steps, "validation_texts")
+        else:
+            # Convenience fallback when separate validation texts are omitted: shift warm-up passages by 1.
+            val_batches = list(warm_batches[1:]) + list(warm_batches[:1])
+
+        anchor = (
+            self._default_anchor
+            if anchor_batch is None
+            else self._validate_token_batch(anchor_batch, "anchor_batch")
+        )
+
         if self.cumulative_sets + sets > RECOMMENDED_MAX_SETS:
             warnings.warn(
                 f"Cumulative sets ({self.cumulative_sets + sets}) exceeds the recommended 1-3 set window. "
@@ -395,52 +583,50 @@ class SteeredLM:
                 stacklevel=2,
             )
 
-        total_steps = sets * STEPS_PER_SET
-        warm_batches = self._prepare_step_batches(warmup_texts, total_steps)
-        if validation_texts is not None:
-            val_batches = self._prepare_step_batches(validation_texts, total_steps)
-        else:
-            # Use shifted warm-up passages as forward validation feedback when separate passages are omitted.
-            shifted = list(warm_batches[1:]) + list(warm_batches[:1])
-            val_batches = shifted
+        ws_snap = self.workspace.snapshot()
+        saved_sets = self.cumulative_sets
+        saved_memory = self._memory.clone()
+        saved_feedback = self._feedback.clone()
 
-        anchor = (
-            self._default_anchor
-            if anchor_batch is None
-            else (anchor_batch[0].to(self.device), anchor_batch[1].to(self.device))
-        )
         phi = self.controller.law().draw(None, deterministic=True)
         step_scales: list[float] = []
         val_deltas: list[float] = []
         rel_dist = 0.0
 
-        for s in range(sets):
-            for j in range(STEPS_PER_SET):
-                idx = s * STEPS_PER_SET + j
-                ce, senses = self.workspace.body.loss(warm_batches[idx], capture=True)
-                _check_finite(ce, "warm-up forward loss")
-                _check_finite(senses.summary, "sensory summary")
-                obs = self._feedback.observe(
-                    senses.summary,
-                    (STEPS_PER_SET - j) / STEPS_PER_SET,
-                    self.workspace.layout,
-                )
-                dist, nxt_mem = self.controller.plan(obs, self._memory)
-                sample = tuple(d.draw(None, deterministic=True) for d in dist.groups())
-                self._feedback, details = self.workspace.step(
-                    phi,
-                    dist,
-                    sample,
-                    senses,
-                    anchor,
-                    val_batches[idx],
-                    self.rho_unit,
-                )
-                self._memory = nxt_mem
-                step_scales.append(details["rho"])
-                val_deltas.append(details["val_delta"])
-                rel_dist = details["cumulative_distance"]
-            self.cumulative_sets += 1
+        try:
+            for s in range(sets):
+                for j in range(STEPS_PER_SET):
+                    idx = s * STEPS_PER_SET + j
+                    ce, senses = self.workspace.body.loss(warm_batches[idx], capture=True)
+                    _check_finite(ce, "warm-up forward loss")
+                    _check_finite(senses.summary, "sensory summary")
+                    obs = self._feedback.observe(
+                        senses.summary,
+                        (STEPS_PER_SET - j) / STEPS_PER_SET,
+                        self.workspace.layout,
+                    )
+                    dist, nxt_mem = self.controller.plan(obs, self._memory)
+                    sample = tuple(d.draw(None, deterministic=True) for d in dist.groups())
+                    self._feedback, details = self.workspace.step(
+                        phi,
+                        dist,
+                        sample,
+                        senses,
+                        anchor,
+                        val_batches[idx],
+                        self.rho_unit,
+                    )
+                    self._memory = nxt_mem
+                    step_scales.append(details["rho"])
+                    val_deltas.append(details["val_delta"])
+                    rel_dist = details["cumulative_distance"]
+                self.cumulative_sets += 1
+        except BaseException:
+            self.workspace.restore(ws_snap)
+            self.cumulative_sets = saved_sets
+            self._memory = saved_memory
+            self._feedback = saved_feedback
+            raise
 
         return SteeringResult(
             sets_applied=sets,
@@ -453,10 +639,10 @@ class SteeredLM:
 
     @t.no_grad()
     def loss(self, texts: str | Sequence[str] | tuple[t.Tensor, t.Tensor]) -> float:
-        """Evaluates cross-entropy loss (nats/token) on one or more texts using the active weights."""
+        """Evaluates cross-entropy loss (nats/token) on one or more texts (or an `(x, y)` tensor pair)."""
         batch = (
-            (texts[0].to(self.device), texts[1].to(self.device))
-            if isinstance(texts, tuple)
+            self._validate_token_batch(texts, "texts")
+            if _is_tensor_pair(texts)
             else self.encode_batch([texts] if isinstance(texts, str) else texts)
         )
         ce, _ = self.workspace.body.loss(batch, capture=False)
@@ -470,19 +656,62 @@ class SteeredLM:
         max_new_tokens: int = 64,
         temperature: float = 0.0,
         top_p: float = 1.0,
+        truncation: TruncationMode = "error",
     ) -> str:
-        """Generates text with static active weights (no weight updates occur during token generation)."""
+        """Generates text with static active weights (no weight updates occur during token generation).
+
+        Args:
+            prompt: Input prompt string.
+            max_new_tokens: Maximum tokens to generate (`1 <= max_new_tokens < max_positions`).
+            temperature: Sampling temperature (`0.0` for greedy decoding).
+            top_p: Nucleus sampling threshold when `temperature > 0`.
+            truncation: How to handle prompts exceeding `max_positions - max_new_tokens`:
+                - `"error"` (default): raises `ValueError` so trailing questions are never silently dropped.
+                - `"left"`: keeps BOS + the most recent tokens (preserving trailing questions) and emits a warning.
+                - `"right"`: keeps BOS + the leading tokens and emits a warning.
+        """
+        if not isinstance(prompt, str):
+            raise TypeError(f"`prompt` must be a string, got {type(prompt).__name__}.")
+        if truncation not in ("error", "left", "right"):
+            raise ValueError(f"Invalid truncation mode '{truncation}'. Expected 'error', 'left', or 'right'.")
+        max_pos = self.baseline_host.max_positions
+        if max_new_tokens < 1 or max_new_tokens >= max_pos:
+            raise ValueError(f"`max_new_tokens` ({max_new_tokens}) must be in [1, {max_pos - 1}].")
+
         bos = self.tokenizer.bos_token_id if self.tokenizer.bos_token_id is not None else 1
         eos = self.tokenizer.eos_token_id if self.tokenizer.eos_token_id is not None else 2
         pad = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 3
-        ids = [bos, *self.tokenizer.encode(prompt, add_special_tokens=False)]
-        max_prompt = max(1, self.baseline_host.max_positions - max_new_tokens)
-        input_ids = t.tensor([ids[:max_prompt]], dtype=t.long, device=self.device)
+        raw_ids = self.tokenizer.encode(prompt, add_special_tokens=False)
+        max_prompt = max_pos - max_new_tokens
+        max_raw = max_prompt - 1  # reserve 1 slot for leading BOS token
+
+        if len(raw_ids) > max_raw:
+            if truncation == "error":
+                raise ValueError(
+                    f"Prompt length ({len(raw_ids) + 1} tokens incl. BOS) + max_new_tokens ({max_new_tokens}) "
+                    f"exceeds model max_positions ({max_pos}). Reduce `max_new_tokens` or pass "
+                    "`truncation='left'` (keeps trailing question) / `truncation='right'`."
+                )
+            warnings.warn(
+                f"Prompt length ({len(raw_ids) + 1} tokens incl. BOS) exceeds budget ({max_prompt}) for "
+                f"max_new_tokens={max_new_tokens}; applying '{truncation}' truncation.",
+                UserWarning,
+                stacklevel=2,
+            )
+            if max_raw <= 0:
+                raw_ids = []
+            elif truncation == "left":
+                raw_ids = raw_ids[-max_raw:]
+            else:
+                raw_ids = raw_ids[:max_raw]
+
+        ids = [bos, *raw_ids]
+        input_ids = t.tensor([ids], dtype=t.long, device=self.device)
         attention_mask = t.ones_like(input_ids)
 
         do_sample = temperature > 0.0
         gen_kwargs = dict(
-            max_new_tokens=min(max_new_tokens, self.baseline_host.max_positions - input_ids.shape[1]),
+            max_new_tokens=min(max_new_tokens, max_pos - input_ids.shape[1]),
             do_sample=do_sample,
             eos_token_id=eos,
             pad_token_id=pad,
@@ -501,7 +730,7 @@ class SteeredLM:
 
     @t.no_grad()
     def reset(self) -> None:
-        """Snaps all 84 weight matrices and controller memory back to 100% bit-exact baseline W_0."""
+        """Restores all 84 weight matrices and controller state bit-for-bit to the initial inference state."""
         self.workspace.reset()
         self.cumulative_sets = 0
         self._memory = ControllerMemory.zero(self.workspace.layout.num_units, self.device)
@@ -509,5 +738,22 @@ class SteeredLM:
 
     @t.no_grad()
     def is_baseline_exact(self) -> bool:
-        """Returns True when all active and master weights match the initial frozen weights bit-for-bit."""
-        return self.workspace.is_baseline_exact() and self.cumulative_sets == 0
+        """Returns True when FP32 master weights, BF16 live inference weights, and controller state match initial baseline."""
+        memory_zero = (
+            bool((self._memory.local == 0).all())
+            and bool((self._memory.whole == 0).all())
+            and bool((self._memory.temp == 0).all())
+        )
+        feedback_zero = (
+            bool((self._feedback.rows == 0).all())
+            and self._feedback.last_val_delta == 0.0
+            and not self._feedback.has_val_delta
+            and not self._feedback.written
+            and self._feedback.decision == -1
+        )
+        return (
+            self.workspace.is_baseline_exact()
+            and self.cumulative_sets == 0
+            and memory_zero
+            and feedback_zero
+        )

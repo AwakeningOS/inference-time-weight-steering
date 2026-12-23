@@ -14,6 +14,14 @@
 {"split": "warmup", "text": "Enzymes accelerate biochemical reactions by stabilizing the transition state and lowering the activation energy barrier without altering the net free-energy difference between reactants and products."}
 {"split": "warmup", "text": "Hannah carried a thermos of hot ginger tea to the skating rink. After thirty minutes on the cold ice, sharing warm cups on the wooden bench helped everyone regain feeling in their fingers."}
 {"split": "warmup", "text": "In optical fibers, light pulses remain confined inside the glass core over tens of kilometers through total internal reflection whenever the core refractive index exceeds that of the surrounding cladding."}
+{"split": "validation", "text": "Atmospheric pressure declines steadily with altitude because a shorter column of air rests above higher elevations, lowering the boiling temperature of water on mountain summits."}
+{"split": "validation", "text": "Victor packed his violin in a hard insulated case before boarding the regional bus so sudden winter drafts at intermediate stops would not pull the strings out of tune."}
+{"split": "validation", "text": "Chlorophyll absorbs blue and red wavelengths strongly while reflecting green light, giving healthy deciduous leaves their characteristic summer color."}
+{"split": "validation", "text": "Nora labeled each glass jar of dried herbs before rearranging the pantry shelves so she could locate thyme and rosemary immediately while cooking."}
+{"split": "validation", "text": "A transformer steps alternating voltage up or down between two coils wound around a shared iron core according to the ratio of their turns."}
+{"split": "validation", "text": "Julian checked the tide chart before walking along the rocky headland, ensuring the narrow cove path would stay dry until he returned at sunset."}
+{"split": "validation", "text": "Capillary action draws liquid upward through narrow porous tubes when adhesion between the liquid and the tube wall outweighs cohesion within the liquid itself."}
+{"split": "validation", "text": "Tessa brought extra clothespins when hanging linen sheets on the breezy balcony line so gusts from the harbor could not pull the corners loose."}
 {"split": "target", "text": "Daniel originally planned to grill vegetables in the backyard for dinner. Half an hour before guests arrived, a gusty thunderstorm rolled over the neighborhood, so he roasted the seasoned vegetables on sheet pans in the kitchen oven instead."}
 {"split": "target", "text": "Sound cannot travel through the vacuum of outer space because mechanical pressure waves require collisions among particles in a medium such as air, water, or solid rock to propagate energy."}
 {"split": "target", "text": "Maya left twenty minutes early for the concert hall after hearing that main street traffic was backed up. Taking the quiet riverside path on foot, she reached the lobby with plenty of time to pick up her tickets."}

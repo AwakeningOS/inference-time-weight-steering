@@ -1,4 +1,4 @@
-"""Block geometry, shared 288-parameter local plasticity law, and weight motion."""
+"""Block geometry, shared 288-parameter elementwise local update law, and weight motion."""
 
 from dataclasses import dataclass
 import torch as t
