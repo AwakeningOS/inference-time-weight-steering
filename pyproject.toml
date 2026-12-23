@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weight-steering"
+version = "0.1.0"
+description = "External weight-steering controller ('caffeine circuit') for frozen Transformer language models at inference time without backpropagating through the host model."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+  {name = "Yusuke Maeda"}
+]
+dependencies = [
+  "torch>=2.2.0",
+  "transformers>=4.40.0",
+  "safetensors>=0.4.0",
+  "huggingface_hub>=0.23.0",
+  "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+triton = ["triton>=2.2.0; platform_system == 'Linux'"]
+
+[tool.setuptools.packages.find]
+include = ["weight_steering*"]
