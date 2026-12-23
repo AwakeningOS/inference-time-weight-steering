@@ -15,7 +15,8 @@ from safetensors.torch import save_file as save_safetensors
 import torch as t
 from transformers import LlamaConfig
 
-from weight_steering import HostModel, SteeredLM, WeightController
+from weight_steering import HostModel, StaticShiftResult, SteeredLM, WeightController
+from weight_steering.host import PROJECTION_ROLES
 from weight_steering.corpus import (
     PASSAGES_PER_FOUR_SET_CHAIN,
     build_four_set_chain,
@@ -99,6 +100,7 @@ def _full_state_digest(lm: SteeredLM) -> str:
             h.update(w.detach().cpu().contiguous().numpy().tobytes())
     h.update(bytes([int(lm.workspace.previous is not None)]))
     h.update(str(lm.cumulative_sets).encode("utf-8"))
+    h.update(repr(lm.active_static_shift).encode("utf-8"))
     for tensor in (lm._memory.local, lm._memory.whole, lm._memory.temp, lm._feedback.rows):
         h.update(tensor.detach().cpu().contiguous().numpy().tobytes())
     meta = (
@@ -336,6 +338,55 @@ def test_standalone_rl_trainer_handles_step0_floating_point_error():
         rl.workspace.step = orig_step
 
 
+def test_standalone_static_shift_distill_apply_rollback_and_reset(tmp_path):
+    """Verifies 0-ms static shift distillation, application, bad-checksum/shape rollback, and bit-exact reset."""
+    lm = _build_tiny_steered_lm(max_positions=32)
+    init_digest = _full_state_digest(lm)
+    chains = [
+        [f"alpha beta gamma delta {i}" for i in range(4)],
+        [f"epsilon zeta eta theta {i}" for i in range(4)],
+    ]
+
+    # distill_static_shift must leave the host & controller untouched
+    delta_dict = lm.distill_static_shift(chains, sets=1)
+    assert set(delta_dict.keys()) == set(PROJECTION_ROLES)
+    assert lm.is_baseline_exact()
+    assert _full_state_digest(lm) == init_digest
+
+    # Apply calibrated static shift
+    sres = lm.apply_static_shift(delta_dict, scale=1.25)
+    assert isinstance(sres, StaticShiftResult)
+    assert sres.scale == 1.25
+    assert sres.relative_displacement > 0.0
+    assert not lm.is_baseline_exact()
+    shifted_digest = _full_state_digest(lm)
+
+    # Bad shape or NaN delta while already shifted must roll back cleanly to shifted_digest
+    bad_dict = dict(delta_dict)
+    bad_dict["v"] = t.zeros((1, 1, 1))
+    with pytest.raises(ValueError, match="shape mismatch"):
+        lm.apply_static_shift(bad_dict)
+    assert _full_state_digest(lm) == shifted_digest
+
+    # Registered static shift with tampered sha256 must fail and roll back
+    st_file = tmp_path / "shift.safetensors"
+    save_safetensors(delta_dict, str(st_file))
+    lm._local_dir = tmp_path
+    lm._ctrl_meta = {
+        "static_shifts": {
+            "tampered": {"file": "shift.safetensors", "default_scale": 1.25, "sha256": "f" * 64}
+        }
+    }
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        lm.apply_static_shift("tampered")
+    assert _full_state_digest(lm) == shifted_digest
+
+    # Reset restores baseline bit-for-bit
+    lm.reset()
+    assert lm.is_baseline_exact()
+    assert _full_state_digest(lm) == init_digest
+
+
 # ---------------------------------------------------------------------------
 # 2. Full 58M Pretrained Checkpoint Integration Tests
 # ---------------------------------------------------------------------------
@@ -420,3 +471,26 @@ def test_58m_long_prompt_left_truncation_and_trainer_smoke(sample_buckets):
     rl = ClosedLoopRLTrainer(lm.baseline_host, ctrl, rho_unit=0.0015, seed=20260907)
     rl_res = rl.step(chain, lm._default_anchor, step_idx=0)
     assert rl_res["kl"] <= 0.55
+
+
+@requires_hf_weights
+def test_58m_bundled_calibrated_static_shift_exact_norm_and_reset(sample_buckets):
+    """Verifies bundled posthoc_rl_ep1 static shift reproduces exact v4 calibrated displacement D=0.01095038 and resets."""
+    lm = SteeredLM.from_pretrained(LOCAL_HF_DIR, variant="posthoc_rl", device=TEST_DEVICE)
+    init_digest = _full_state_digest(lm)
+    base_loss = lm.loss(sample_buckets["target"])
+
+    sres = lm.apply_static_shift()
+    assert sres.shift_name == "posthoc_rl_ep1"
+    assert sres.scale == 1.25
+    assert abs(sres.relative_displacement - 0.010950378541509464) < 1e-7
+    assert not lm.is_baseline_exact()
+    assert lm.loss(sample_buckets["target"]) < base_loss
+
+    raw_res = lm.apply_static_shift(scale=1.0)
+    assert abs(raw_res.relative_displacement - 0.008760302794141023) < 1e-7
+
+    lm.reset()
+    assert lm.is_baseline_exact()
+    assert _full_state_digest(lm) == init_digest
+    assert lm.loss(sample_buckets["target"]) == base_loss

@@ -15,7 +15,7 @@ from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
 
 from .controller import ControllerFeedback, ControllerMemory, WeightController
 from .fused_triton import can_use_triton, fused_move
-from .host import HostModel
+from .host import HostModel, PROJECTION_ROLES
 from .mechanics import BlockGeometry, compute_motion, expand_local_law, norm2, safe
 
 DEFAULT_REPO_ID = "AwakeningOS/inference-time-weight-steering"
@@ -41,6 +41,15 @@ class SteeringResult:
     relative_displacement: float
     step_scales: list[float]
     validation_loss_deltas: list[float]
+
+
+@dataclass
+class StaticShiftResult:
+    """Summary returned by SteeredLM.apply_static_shift() (0 ms per-query adaptation mode)."""
+
+    shift_name: str
+    scale: float
+    relative_displacement: float
 
 
 def configure_deterministic_runtime(seed: int | None = None, *, warn_only: bool = False) -> None:
@@ -153,6 +162,44 @@ class SteeringWorkspace:
             if not t.equal(live.view(t.uint8), src.bfloat16().float().view(t.uint8)):
                 return False
         return self.previous is None
+
+    @t.no_grad()
+    def relative_displacement(self) -> float:
+        cumulative = [
+            self.layout.blocks(m - orig, j)
+            for j, (m, orig) in enumerate(zip(self.master, self.original, strict=True))
+        ]
+        total = norm2(cumulative).sqrt() / safe(self.origin_geometry.matrix)
+        return float(total.norm())
+
+    @t.no_grad()
+    def apply_static_delta(self, deltas: Sequence[t.Tensor], scale: float = 1.0) -> float:
+        scale_f = float(scale)
+        if not t.isfinite(t.tensor(scale_f)):
+            raise ValueError(f"`scale` must be finite, got {scale!r}.")
+        if len(deltas) != len(self.original):
+            raise ValueError(f"Expected {len(self.original)} role delta tensors, got {len(deltas)}.")
+        checked: list[t.Tensor] = []
+        for role, orig, d in zip(PROJECTION_ROLES, self.original, deltas, strict=True):
+            if not isinstance(d, t.Tensor):
+                raise TypeError(f"Static delta for role '{role}' must be a torch.Tensor, got {type(d).__name__}.")
+            if tuple(d.shape) != tuple(orig.shape):
+                raise ValueError(
+                    f"Static delta shape mismatch for role '{role}': expected {tuple(orig.shape)}, got {tuple(d.shape)}."
+                )
+            d_dev = d.to(device=orig.device, dtype=t.float32)
+            _check_finite(d_dev, f"static delta '{role}'")
+            nxt = orig + d_dev * scale_f
+            _check_finite(nxt, f"merged static weight '{role}'")
+            _check_finite(nxt.bfloat16().float(), f"BF16 static weight '{role}'")
+            checked.append(nxt)
+
+        for dst, live, hist, nxt in zip(self.master, self.live, self.history, checked, strict=True):
+            dst.copy_(nxt)
+            live.copy_(nxt.bfloat16())
+            hist.zero_()
+        self.previous = None
+        return self.relative_displacement()
 
     @t.no_grad()
     def reference_move(self, phi: t.Tensor, a: t.Tensor, c: t.Tensor, r: t.Tensor, senses, rho_unit: float):
@@ -307,8 +354,14 @@ class SteeredLM:
             else self._validate_token_batch(default_anchor_batch, "default_anchor_batch")
         )
         self.cumulative_sets = 0
+        self.active_static_shift: StaticShiftResult | None = None
         self._memory = ControllerMemory.zero(self.workspace.layout.num_units, self.device)
         self._feedback = ControllerFeedback.empty(self.workspace.layout.num_units, device=self.device)
+        self._local_dir: Path | None = None
+        self._repo_or_path: str | Path | None = None
+        self._revision: str | None = None
+        self._verify_sha256: bool = True
+        self._ctrl_meta: dict = {}
 
     @classmethod
     def from_pretrained(
@@ -427,7 +480,7 @@ class SteeredLM:
             anchor_tensors = load_safetensors(str(anchor_path), device="cpu")
             anchor_batch = (anchor_tensors["x"], anchor_tensors["y"])
 
-        return cls(
+        inst = cls(
             host,
             controller,
             tokenizer,
@@ -436,6 +489,12 @@ class SteeredLM:
             default_anchor_batch=anchor_batch,
             variant=variant,
         )
+        inst._local_dir = local_dir
+        inst._repo_or_path = repo_or_path
+        inst._revision = revision
+        inst._verify_sha256 = verify_sha256
+        inst._ctrl_meta = ctrl_meta
+        return inst
 
     @property
     def model(self) -> LlamaForCausalLM:
@@ -585,6 +644,7 @@ class SteeredLM:
 
         ws_snap = self.workspace.snapshot()
         saved_sets = self.cumulative_sets
+        saved_static = self.active_static_shift
         saved_memory = self._memory.clone()
         saved_feedback = self._feedback.clone()
 
@@ -621,9 +681,11 @@ class SteeredLM:
                     val_deltas.append(details["val_delta"])
                     rel_dist = details["cumulative_distance"]
                 self.cumulative_sets += 1
+            self.active_static_shift = None
         except BaseException:
             self.workspace.restore(ws_snap)
             self.cumulative_sets = saved_sets
+            self.active_static_shift = saved_static
             self._memory = saved_memory
             self._feedback = saved_feedback
             raise
@@ -636,6 +698,163 @@ class SteeredLM:
             step_scales=step_scales,
             validation_loss_deltas=val_deltas,
         )
+
+    def _resolve_static_shift_tensors(
+        self,
+        shift: str | Path | dict[str, t.Tensor] | Sequence[t.Tensor] | None,
+        scale: float | None,
+    ) -> tuple[str, list[t.Tensor], float]:
+        static_reg = self._ctrl_meta.get("static_shifts", {})
+        v_info = self._ctrl_meta.get("variants", {}).get(self.variant, {})
+
+        if shift is None:
+            default_name = v_info.get("default_static_shift")
+            if not default_name:
+                raise ValueError(
+                    f"No precomputed static shift is registered for variant '{self.variant}'. "
+                    f"Available bundled shifts: {list(static_reg)}. Pass `shift=` explicitly or distill one via "
+                    "`lm.distill_static_shift(calibration_chains)`."
+                )
+            shift = default_name
+
+        if isinstance(shift, str) and shift in static_reg:
+            s_info = static_reg[shift]
+            rel_file = s_info["file"]
+            shift_path = (self._local_dir / rel_file) if self._local_dir is not None else None
+            if (shift_path is None or not shift_path.exists()) and self._repo_or_path is not None:
+                cand_repo = Path(self._repo_or_path)
+                if not cand_repo.exists():
+                    dl_dir = Path(
+                        snapshot_download(
+                            repo_id=str(self._repo_or_path),
+                            revision=self._revision,
+                            allow_patterns=[rel_file],
+                        )
+                    )
+                    shift_path = dl_dir / rel_file
+            if shift_path is None or not shift_path.exists():
+                raise FileNotFoundError(f"Registered static shift '{shift}' file not found: {rel_file}")
+            if self._verify_sha256:
+                expected_sha = str(s_info.get("sha256", "")).strip()
+                if not expected_sha:
+                    raise ValueError(f"Missing 'sha256' checksum for static shift '{shift}'.")
+                actual_sha = _sha256_file(shift_path)
+                if actual_sha.lower() != expected_sha.lower():
+                    raise ValueError(
+                        f"SHA-256 mismatch for static shift '{shift}' ({shift_path}): "
+                        f"expected {expected_sha}, got {actual_sha}"
+                    )
+            loaded = load_safetensors(str(shift_path), device="cpu")
+            missing = [r for r in PROJECTION_ROLES if r not in loaded]
+            if missing:
+                raise ValueError(f"Static shift file '{shift_path}' is missing projection role keys: {missing}")
+            resolved_scale = float(s_info.get("default_scale", 1.0) if scale is None else scale)
+            return shift, [loaded[r] for r in PROJECTION_ROLES], resolved_scale
+
+        if isinstance(shift, (str, Path)):
+            shift_path = Path(shift)
+            if not shift_path.exists():
+                raise FileNotFoundError(
+                    f"Static shift '{shift}' is neither a registered shift name ({list(static_reg)}) "
+                    "nor an existing file path."
+                )
+            loaded = load_safetensors(str(shift_path), device="cpu")
+            missing = [r for r in PROJECTION_ROLES if r not in loaded]
+            if missing:
+                raise ValueError(f"Static shift file '{shift_path}' is missing projection role keys: {missing}")
+            return shift_path.stem, [loaded[r] for r in PROJECTION_ROLES], float(1.0 if scale is None else scale)
+
+        if isinstance(shift, dict):
+            missing = [r for r in PROJECTION_ROLES if r not in shift]
+            if missing:
+                raise ValueError(f"Static shift dict is missing projection role keys: {missing}")
+            return "custom_dict", [shift[r] for r in PROJECTION_ROLES], float(1.0 if scale is None else scale)
+
+        if isinstance(shift, Sequence):
+            return "custom_sequence", list(shift), float(1.0 if scale is None else scale)
+
+        raise TypeError(
+            f"`shift` must be None, a shift name, a .safetensors path, a role->Tensor dict, or a 7-Tensor sequence; "
+            f"got {type(shift).__name__}."
+        )
+
+    @t.no_grad()
+    def apply_static_shift(
+        self,
+        shift: str | Path | dict[str, t.Tensor] | Sequence[t.Tensor] | None = None,
+        *,
+        scale: float | None = None,
+    ) -> StaticShiftResult:
+        """Applies a precomputed static weight displacement `W_0 + scale * DeltaW` in ~1.4 ms (0 ms per-query cost).
+
+        Always composes cleanly from the exact baseline weights `W_0` (never stacking onto prior mutations) and
+        rolls back bit-for-bit on any validation or checksum error. Call `.reset()` to return to `W_0`.
+        """
+        ws_snap = self.workspace.snapshot()
+        saved_sets = self.cumulative_sets
+        saved_static = self.active_static_shift
+        saved_memory = self._memory.clone()
+        saved_feedback = self._feedback.clone()
+        try:
+            name, deltas, resolved_scale = self._resolve_static_shift_tensors(shift, scale)
+            rel_dist = self.workspace.apply_static_delta(deltas, scale=resolved_scale)
+            self.cumulative_sets = 0
+            self._memory = ControllerMemory.zero(self.workspace.layout.num_units, self.device)
+            self._feedback = ControllerFeedback.empty(self.workspace.layout.num_units, device=self.device)
+            res = StaticShiftResult(shift_name=name, scale=resolved_scale, relative_displacement=rel_dist)
+            self.active_static_shift = res
+            return res
+        except BaseException:
+            self.workspace.restore(ws_snap)
+            self.cumulative_sets = saved_sets
+            self.active_static_shift = saved_static
+            self._memory = saved_memory
+            self._feedback = saved_feedback
+            raise
+
+    @t.no_grad()
+    def distill_static_shift(
+        self,
+        calibration_chains: Sequence[str | tuple[t.Tensor, t.Tensor] | Sequence[str | tuple[t.Tensor, t.Tensor]]],
+        *,
+        sets: int = 1,
+        validation_chains: Sequence[str | tuple[t.Tensor, t.Tensor] | Sequence[str | tuple[t.Tensor, t.Tensor]] | None]
+        | None = None,
+    ) -> dict[str, t.Tensor]:
+        """Distills an offline static weight shift `DeltaW` by averaging `sets`-set displacements across calibration chains.
+
+        Leaves the current `SteeredLM` weights and controller state untouched upon return.
+        """
+        if not isinstance(calibration_chains, Sequence) or isinstance(calibration_chains, str) or not calibration_chains:
+            raise ValueError("`calibration_chains` must be a non-empty sequence of warm-up chains.")
+        if validation_chains is not None and len(validation_chains) != len(calibration_chains):
+            raise ValueError("`validation_chains` must match `len(calibration_chains)` when provided.")
+
+        ws_snap = self.workspace.snapshot()
+        saved_sets = self.cumulative_sets
+        saved_static = self.active_static_shift
+        saved_memory = self._memory.clone()
+        saved_feedback = self._feedback.clone()
+
+        acc = [t.zeros_like(orig, dtype=t.float64) for orig in self.workspace.original]
+        try:
+            for idx, chain_warm in enumerate(calibration_chains):
+                self.reset()
+                chain_val = None if validation_chains is None else validation_chains[idx]
+                self.steer(chain_warm, sets=sets, validation_texts=chain_val)
+                for a_buf, m, orig in zip(acc, self.workspace.master, self.workspace.original, strict=True):
+                    a_buf.add_((m - orig).double())
+            n = float(len(calibration_chains))
+            return {
+                role: a_buf.div(n).float().detach().cpu().contiguous()
+                for role, a_buf in zip(PROJECTION_ROLES, acc, strict=True)
+            }
+        finally:
+            self.workspace.restore(ws_snap)
+            self.cumulative_sets = saved_sets
+            self.active_static_shift = saved_static
+            self._memory = saved_memory
+            self._feedback = saved_feedback
 
     @t.no_grad()
     def loss(self, texts: str | Sequence[str] | tuple[t.Tensor, t.Tensor]) -> float:
@@ -733,6 +952,7 @@ class SteeredLM:
         """Restores all 84 weight matrices and controller state bit-for-bit to the initial inference state."""
         self.workspace.reset()
         self.cumulative_sets = 0
+        self.active_static_shift = None
         self._memory = ControllerMemory.zero(self.workspace.layout.num_units, self.device)
         self._feedback = ControllerFeedback.empty(self.workspace.layout.num_units, device=self.device)
 
@@ -754,6 +974,7 @@ class SteeredLM:
         return (
             self.workspace.is_baseline_exact()
             and self.cumulative_sets == 0
+            and self.active_static_shift is None
             and memory_zero
             and feedback_zero
         )

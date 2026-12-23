@@ -1,14 +1,15 @@
-"""Inference-Time Weight Steering for Frozen Transformer Language Models."""
+"""Forward-Only Weight Modulation and Inference-Time Weight Steering for a Frozen Transformer."""
 
 from .controller import WeightController
 from .host import HostModel
-from .steerer import SteeredLM, SteeringResult, configure_deterministic_runtime
+from .steerer import StaticShiftResult, SteeredLM, SteeringResult, configure_deterministic_runtime
 
 __all__ = [
     "SteeredLM",
     "SteeringResult",
+    "StaticShiftResult",
     "HostModel",
     "WeightController",
     "configure_deterministic_runtime",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
