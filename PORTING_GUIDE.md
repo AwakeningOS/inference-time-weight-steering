@@ -61,7 +61,7 @@ A direct zero-activation diagnostic on the bundled `58M` `posthoc_rl` local law 
 | `Up` | `786,432 / 786,432` (`100%`) | `0.00117` |
 | `Down` | `786,432 / 786,432` (`100%`) | `0.00419` |
 
-*(Note: This table is an analytical zero-activation check on the `58M` checkpoint, not an MoE training run, but it exposes an immediate bug if ported naively to sparse MoE.)*
+*(Scope note: The table above is a verified analytical zero-activation check on the bundled Dense `58M` checkpoint. Hardware porting runs on GQA, MoE, MLA, SSM, or quantized models and multi-billion-parameter VRAM footprints below are architectural engineering projections rather than completed benchmarks.)*
 
 **Mandatory MoE rules:**
 1. **Hard-mask inactive experts (`active_mask == False`) out of weight writes:** Unrouted experts must suffer `0.0` bit change.
@@ -81,10 +81,10 @@ Scaling up hits two distinct bottlenecks—one in the host workspace and one ins
 * `can_use_triton()` (`fused_triton.py:20`) is currently gated to `num_layers == 12 and num_heads == 8` (with `8` hardcoded inside `_edge_kernel`). Any other shape falls back to pure-PyTorch `expand_local_law()` (`mechanics.py:96`), which stacks all layers (`host.proj`) and materializes `[blocks, d_out, d_in, 7]` plus `[..., 16]` at once—exceeding **`100 GB` VRAM** on a `9B` MLP alone.
   * **Fix:** Stream local-law evaluation **layer-by-layer / block-by-block** without `t.stack` across layers, or generalize `_edge_kernel` to parameterize `H_ROLE: tl.constexpr`.
 * `SteeringWorkspace` (`steerer.py:100`) keeps `original` (FP32), `master` (FP32), `history` (FP32), and `live` (BF16-rounded) tensors plus a transactional `snapshot()` clone. At `7B–9B+`, keep `W_0` in pinned CPU RAM (or quantized storage) and store only active deltas on GPU.
-* **Do NOT blindly assume `V+O`-only steering is lossless:** On our `58M` host (`slim/tables/effects.csv`), restricting the unscaled Episode-1 static shift from all `7` roles (`J = +0.009370`) to `V+O` (`+0.007481`) loses **`~20%`** of utility, and `V+O` per-matrix rank-1 (`+0.005856`) loses **`~38%`**. Always profile per-role ablation utility on your target model before dropping roles.
+* **Do NOT blindly assume `V+O`-only steering is lossless:** On our `58M` host (`slim/tables/effects.csv`), restricting the unscaled Episode-1 static shift from all `7` roles (`J = +0.009370`) to `V+O` (`+0.007481`) loses **`~20%`** of utility (`~14.4%` when displacement-matched to `D = 0.01095`), and `V+O` per-matrix rank-1 (`+0.005856`) loses **`~38%`** (`~21.9%` displacement-matched). Always profile per-role ablation utility on your target model before dropping roles.
 
 ### B. Controller Cross-Block Self-Attention Quadratic Scaling (`controller.py:246`)
-`WeightController` runs full all-to-all self-attention across every controllable unit `U`, and `c_base` (`nn.Parameter(t.zeros(U))`) is sized to `U`:
+`WeightController` runs full all-to-all self-attention across every controllable unit `U`, and `c_base` (`nn.Parameter(t.zeros(U))`) is sized to `U` (ratios below approximate the $U^2$ cross-block attention matrix term assuming uniform layers and all experts enumerated):
 
 | Illustrative Backbone Configuration | Controllable Units `U` | Cross-Block Self-Attention Compute Ratio |
 |---|---:|---:|
@@ -127,7 +127,7 @@ On 4-bit/8-bit hosts, small weight steps can vanish under integer rounding, and 
 ## 6. Training Checkpoints, Calibration, and Empirical Guardrails
 
 1. **Gradient Checkpointing & Forward Hooks (`host.py:150-155`, `trainer.py`):** `HostModel.forward()` already removes its forward hooks inside a `finally:` block before `HostModel.gradients()` invokes `torch.autograd.grad`, so sensory capture and teacher-gradient computation do not inherently require two separate forward passes. When enabling `gradient_checkpointing_enable()` on multi-billion-parameter hosts, explicitly verify `autograd.grad` compatibility, exact hook invocation count (`1x`, not `2x`), and peak VRAM savings.
-2. **Re-calibrate `rho_0` and always benchmark against the `0 ms` static shift first:** Sensitivity of logits to relative Frobenius weight shifts changes across scales; sweep `rho_0` from a smaller grid (`1e-4` to `2e-3`) strictly on a disjoint calibration split. Then distill the calibration-averaged shift (`distill_static_shift()`) and tune scalar `alpha*`: if `W_0 + alpha* mean(DeltaW)` matches or beats per-query closed-loop warm-up (as on our `58M` host: `J = +0.01126` at `0 ms` vs. `+0.01085` at `634.4 ms`), deploy the static merge.
+2. **Re-calibrate `rho_0` and always benchmark against the offline static shift across scoring masks:** Sensitivity of logits to relative Frobenius weight shifts changes across scales; sweep `rho_0` from a smaller grid (`1e-4` to `2e-3`) strictly on calibration data disjoint from test. Then distill the calibration-averaged shift (`distill_static_shift()`) and tune scalar `alpha*`: compare both full-sequence utility and answer-only utility (`W_0 + alpha* mean(DeltaW)` vs. closed-loop warm-up) before deciding whether per-query closed-loop execution justifies its compute overhead.
 3. **Test relational memorization empirically rather than assuming Dense limits everywhere:** On our `58M` dense host and training setup, novel `24`-pair country–capital binding scored `50.0%` both pre- and post-RL (with `2`-scalar error compression vs. training objective not yet causally separated). Whether input-routed architectures such as MoE—where different inputs activate distinct parameter subsets—reduce cross-item interference is an open empirical question worth testing directly.
 
 ---

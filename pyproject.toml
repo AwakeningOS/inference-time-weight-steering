@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "weight-steering"
-version = "0.1.0"
-description = "External weight-steering controller ('caffeine circuit') for frozen Transformer language models at inference time without backpropagating through the host model."
+version = "0.2.0"
+description = "Forward-only weight modulation of frozen Transformer language models: pre-inference closed-loop controllers and offline static weight shifts without host backpropagation."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"

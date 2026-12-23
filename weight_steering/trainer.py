@@ -291,7 +291,12 @@ class ClosedLoopRLTrainer:
         self.seed = seed
         self.kl_limit = kl_limit
         self.halvings = halvings
-        self.gated = gated
+        if gated:
+            raise NotImplementedError(
+                "Discrete Write/Skip/Halt rollout gating (`gated=True`) is an ablation from Table 1 of the paper "
+                "and is not supported by the continuous-write reference trainer (`gated=False`)."
+            )
+        self.gated = False
 
         core_modules = (
             controller.enc,

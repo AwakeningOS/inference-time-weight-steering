@@ -90,7 +90,9 @@ def _build_tiny_steered_lm(max_positions: int = 32) -> SteeredLM:
     host = HostModel.from_config(cfg).to("cpu").eval()
     ctrl = WeightController(host.layout).to("cpu").eval()
     tok = _TinyWordTokenizer()
-    return SteeredLM(host, ctrl, tok, rho_unit=0.002, use_triton=False, variant="tiny_unit")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Text of .* exceeds .* applying right truncation")
+        return SteeredLM(host, ctrl, tok, rho_unit=0.002, use_triton=False, variant="tiny_unit")
 
 
 def _full_state_digest(lm: SteeredLM) -> str:
@@ -152,6 +154,12 @@ def test_standalone_rollback_and_is_baseline_exact():
     assert lm.is_baseline_exact()
 
     lm._feedback.written = True
+    assert not lm.is_baseline_exact()
+    lm.reset()
+    assert lm.is_baseline_exact()
+
+    # Mutating workspace history buffers directly must also invalidate is_baseline_exact()
+    lm.workspace.history[0].view(-1)[0] = 1.0
     assert not lm.is_baseline_exact()
     lm.reset()
     assert lm.is_baseline_exact()
@@ -311,6 +319,8 @@ def test_standalone_rl_trainer_handles_step0_floating_point_error():
     ctrl = lm.controller.train()
     for p in ctrl.parameters():
         p.requires_grad_(True)
+    with pytest.raises(NotImplementedError, match="Discrete Write/Skip/Halt"):
+        ClosedLoopRLTrainer(lm.baseline_host, ctrl, rho_unit=0.002, seed=20260907, gated=True)
     rl = ClosedLoopRLTrainer(lm.baseline_host, ctrl, rho_unit=0.002, seed=20260907)
 
     orig_step = rl.workspace.step

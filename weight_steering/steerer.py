@@ -107,7 +107,12 @@ def _round_bf16_copy(host: HostModel) -> HostModel:
 
 
 class SteeringWorkspace:
-    """Dual-buffer FP32 master + BF16-rounded live workspace with bit-exact reset to initial inference state."""
+    """Dual-buffer FP32 master + BF16-rounded live workspace (stored in FP32 tensors) for the 84 steered projections.
+
+    Tracks and restores the 84 target linear projection matrices (`q, k, v, o, gate, up, down`) and their
+    step-history buffers bit-for-bit. Non-target parameters (token embeddings and RMSNorm weights) are never
+    modified by steering operations and lie outside workspace reset/inspection scope.
+    """
 
     @t.no_grad()
     def __init__(self, baseline_host: HostModel, use_triton: bool = True):
@@ -156,10 +161,12 @@ class SteeringWorkspace:
 
     @t.no_grad()
     def is_baseline_exact(self) -> bool:
-        for m, src, live in zip(self.master, self.original, self.live, strict=True):
+        for m, src, live, hist in zip(self.master, self.original, self.live, self.history, strict=True):
             if not t.equal(m.view(t.uint8), src.view(t.uint8)):
                 return False
             if not t.equal(live.view(t.uint8), src.bfloat16().float().view(t.uint8)):
+                return False
+            if bool(hist.count_nonzero()):
                 return False
         return self.previous is None
 
@@ -614,9 +621,14 @@ class SteeredLM:
     ) -> SteeringResult:
         """Runs `sets` pre-inference warm-up sets (8 forward-only weight updates per set).
 
+        Recommended usage: episodic reset (`sets=1` followed by `.reset()`) or `apply_static_shift()`, with short
+        carry-over limited to `1-2` sets (`> 3` cumulative sets emits a `UserWarning` as non-story utility degrades).
+        When `validation_texts` is omitted, `warmup_texts` is cyclic-shifted by 1 step as a convenience fallback;
+        pass disjoint `validation_texts` to reproduce the paper's separated validation stream.
+
         Transactional guarantee: all input batches are validated upfront, and if any runtime or numerical
-        exception occurs mid-update, weights, controller memory, feedback, and `cumulative_sets` are rolled
-        back bit-for-bit to their exact state prior to calling `steer()`.
+        exception occurs mid-update, weights, history buffers, controller memory, feedback, and `cumulative_sets`
+        are rolled back bit-for-bit to their exact state prior to calling `steer()`.
         """
         if sets < 1:
             raise ValueError("`sets` must be >= 1.")
@@ -636,8 +648,9 @@ class SteeredLM:
 
         if self.cumulative_sets + sets > RECOMMENDED_MAX_SETS:
             warnings.warn(
-                f"Cumulative sets ({self.cumulative_sets + sets}) exceeds the recommended 1-3 set window. "
-                "Prolonged carry-over over-accumulates V/O directions; call .reset() to restore baseline.",
+                f"Cumulative sets ({self.cumulative_sets + sets}) exceeds the 3-set warning threshold "
+                "(recommended horizon: 1 set with .reset(), or 1-2 sets short carry-over). "
+                "Prolonged carry-over concentrates V/O singular directions; call .reset() to restore baseline.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -785,10 +798,17 @@ class SteeredLM:
         *,
         scale: float | None = None,
     ) -> StaticShiftResult:
-        """Applies a precomputed static weight displacement `W_0 + scale * DeltaW` in ~1.4 ms (0 ms per-query cost).
+        """Applies a precomputed static weight displacement `W_0 + scale * DeltaW` (`0 ms` per-query adaptation cost).
 
-        Always composes cleanly from the exact baseline weights `W_0` (never stacking onto prior mutations) and
-        rolls back bit-for-bit on any validation or checksum error. Call `.reset()` to return to `W_0`.
+        Timing note (RTX 3090): once applied, queries incur zero adaptation passes (`0 ms/query`). The one-time
+        application itself takes `~1.41 ms` (`+72.0 MiB`) for GPU-resident FP32 tensor folding alone, `~12.5 ms`
+        when passing a GPU tensor dict, and `~120.5 ms` (`+960.1 MiB` peak transient snapshot) when verifying
+        SHA-256, loading from local disk, checking finiteness, and updating BF16-rounded live buffers.
+
+        Registered bundled shifts default to their calibrated `default_scale` (`1.25` for `posthoc_rl_ep1`),
+        whereas custom files/dicts default to `1.0` (re-calibrate `scale` on held-out calibration data for new
+        controllers rather than reusing `1.25`). Always composes from exact baseline `W_0` and rolls back
+        bit-for-bit on any validation or checksum error. Call `.reset()` to return to `W_0`.
         """
         ws_snap = self.workspace.snapshot()
         saved_sets = self.cumulative_sets
@@ -823,7 +843,9 @@ class SteeredLM:
     ) -> dict[str, t.Tensor]:
         """Distills an offline static weight shift `DeltaW` by averaging `sets`-set displacements across calibration chains.
 
-        Leaves the current `SteeredLM` weights and controller state untouched upon return.
+        Pass explicit disjoint `validation_chains` to match the paper's separated validation protocol, and calibrate
+        the static multiplier `scale` on calibration data when distilling from a newly trained controller.
+        Leaves the current `SteeredLM` weights, history buffers, and controller state untouched upon return.
         """
         if not isinstance(calibration_chains, Sequence) or isinstance(calibration_chains, str) or not calibration_chains:
             raise ValueError("`calibration_chains` must be a non-empty sequence of warm-up chains.")
@@ -949,7 +971,11 @@ class SteeredLM:
 
     @t.no_grad()
     def reset(self) -> None:
-        """Restores all 84 weight matrices and controller state bit-for-bit to the initial inference state."""
+        """Restores all 84 steered projection matrices, history buffers, and controller state bit-for-bit to initial baseline.
+
+        Note: non-target parameters outside the 84 steered projections (e.g., embeddings and RMSNorm weights)
+        are never modified by `SteeredLM` and are not managed by `reset()`.
+        """
         self.workspace.reset()
         self.cumulative_sets = 0
         self.active_static_shift = None
@@ -958,7 +984,7 @@ class SteeredLM:
 
     @t.no_grad()
     def is_baseline_exact(self) -> bool:
-        """Returns True when FP32 master weights, BF16 live inference weights, and controller state match initial baseline."""
+        """Returns True when all 84 steered FP32 master/BF16 live matrices, history buffers, and controller states match initial baseline."""
         memory_zero = (
             bool((self._memory.local == 0).all())
             and bool((self._memory.whole == 0).all())

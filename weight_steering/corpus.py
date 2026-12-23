@@ -11,6 +11,8 @@ from .steerer import STEPS_PER_SET
 from .trainer import EpisodeSplit
 
 FORBIDDEN_EVAL_SPLITS = frozenset({"target", "test", "eval", "evaluation"})
+# Reference standalone trainer uses 1 evaluation passage per episode: 4 x (8 + 8 + 1) = 68 passages
+# (paper Stage-2 RL experiments used 8-passage evaluation batches: 4 x (8 + 8 + 8) = 96 passages).
 PASSAGES_PER_FOUR_SET_CHAIN = 4 * (2 * STEPS_PER_SET + 1)  # 68 distinct passages
 
 

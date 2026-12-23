@@ -4,7 +4,7 @@
 
 Official reference runtime and pretrained weights for **Forward-Only Weight Modulation of a Frozen Transformer: Short-Horizon Utility, Static Distillation, and Spectral Collapse** (*Yusuke Maeda, 2026*).
 
-Provides a `57.68M`-parameter standard-MHA Llama language model, `6` trained `117,096`-parameter (`0.203%`) external weight controllers, and a **calibrated `0 ms` static weight shift** distilled offline from the controller's learned modulation direction—with bit-exact `.reset()` back to initial weights `W_0`.
+Provides a `57.68M`-parameter standard-MHA Llama language model, `6` trained `117,096`-parameter (`0.203%`, including the shared `288`-parameter elementwise local rule; `116,226` parameters active on the non-gated deterministic write path) external weight controllers, and a **calibrated static weight shift** distilled offline (`0 ms` per-query adaptation cost after one-time merge)—with bit-exact `.reset()` back to initial weights `W_0`.
 
 > **Model Scope:** Bundled checkpoints and static shifts are strictly for the included `58M` standard-MHA Llama host. They cannot be plugged zero-shot into other backbones (such as Qwen-9B, Llama-3 GQA, MoE, MLA, or Mamba). If you want to adapt this mechanism to another model, hand **[`PORTING_GUIDE.md`](./PORTING_GUIDE.md)** directly to your coding AI agent.
 
@@ -13,23 +13,24 @@ Provides a `57.68M`-parameter standard-MHA Llama language model, `6` trained `11
 ## Overview (Verified on the Bundled 58M Host)
 
 ### Two Operating Modes
-1. **Calibrated Static Shift (`lm.apply_static_shift()`, Recommended — `0 ms` per-query adaptation cost):**
-   * Pre-merges the `16`-chain calibration-averaged Set-1 weight displacement scaled by `1.25` (`1.41 ms` one-time merge on RTX 3090, `+72.0 MiB` peak extra memory, `0` adaptation forward passes per query).
-   * Achieves held-out `32`-chain mean utility **`J = +0.01126`** (`32/32` chains positive; `+0.00680` excluding `TimeTravel`; `+0.00528` excluding `TimeTravel` and formatting tokens), outperforming per-episode closed-loop warm-up on **`20/32` chains** (`p = 0.0358`; unscaled `1.0x` mean shift scores `J = +0.00937`).
+1. **Calibrated Static Shift (`lm.apply_static_shift()`, Recommended for Zero Per-Query Overhead — `0 ms/query`):**
+   * Pre-merges the `16`-chain Set-1 weight displacement (calibrated on `16` chains from the RL training split, strictly disjoint from the `32` evaluation chains, using `1` post-hoc training seed) scaled by `1.25`. Once merged, queries require **`0` adaptation forward passes (`0 ms` per-query adaptation cost)**. On RTX 3090, GPU-resident FP32 tensor folding alone takes `1.41 ms` (`+72.0 MiB`), applying a GPU tensor dict takes `12.5 ms` (`+924.1 MiB`), and local `lm.apply_static_shift()` including SHA-256 verification, disk load, finite checks, and BF16 live-buffer update takes `120.5 ms` (`+960.1 MiB` peak transient snapshot).
+   * Achieves full-sequence `32`-chain mean utility **`J = +0.01126`** (`32/32` chains positive vs. base; `+0.00680` excluding `TimeTravel`; `+0.00528` excluding `TimeTravel` and formatting tokens), slightly outperforming per-episode closed-loop warm-up on the primary full-sequence metric (`20/32` chains, paired two-sided Wilcoxon `p = 0.0358`; unscaled `1.0x` mean shift scores `J = +0.00937`).
    * Retains **`55.51%`** valid option-letter emission (`57.45%` unmodified base; `14.69%` greedy accuracy vs. `15.33%` base) on the fixed `463`-item multiple-choice panel, and shifts the decontaminated `170,472`-item zero-shot suite by **`+0.37 pt`** 6-task macro (`+0.12 pt` micro, `+0.07 pt` 4-task macro excluding `EWoK` and `GlobalPIQA`).
 2. **Closed-Loop Pre-Inference Warm-Up (`lm.steer(warmup_texts, sets=1)`):**
-   * Executes `8` forward-only weight updates (`40` LM forward passes, `0` LM backward passes, `634.4 ms` per set and `+965.6 MiB` peak transient workspace memory on RTX 3090) using activation statistics, two scalar prediction-error summaries, and weight-displacement feedback.
-   * Under `1`-set episodic reset, achieves **`J = +0.01085`** (`32/32` chains positive across all token masks), `52.59%` valid option-letter rate on the fixed `463`-item panel, and `+0.51 pt` 6-task macro (`+0.11 pt` micro, `+0.10 pt` 4-task macro) on the `170,472`-item zero-shot suite.
+   * Executes `8` forward-only weight updates (`40` LM forward passes, `0` LM backward passes; `634.4 ms` internal benchmark / `681.8 ms` public API mean per set and `+965.6 MiB` peak transient workspace memory on RTX 3090) using activation statistics, two scalar prediction-error summaries, and weight-displacement feedback.
+   * Under `1`-set episodic reset, achieves full-sequence **`J = +0.01085`** (`32/32` chains positive across all token masks; `+0.00635` excluding `TimeTravel`; `+0.00544` excluding both), `52.59%` valid option-letter rate (`14.85%` greedy accuracy) on the fixed `463`-item panel, and `+0.51 pt` 6-task macro (`+0.11 pt` micro, `+0.10 pt` 4-task macro) on the `170,472`-item zero-shot suite.
+   * **Scoring-mask reversal (full-sequence vs. answer-only):** While the calibrated static shift slightly leads on full-sequence `J` (`+0.01126` vs. `+0.01085`) and ties under strict non-story masking (`+0.00528` vs. `+0.00544`, Holm `p = 0.665`), an exploratory post-hoc evaluation restricted to **answer tokens only** (`Answer:` to EOS, keeping the full-sequence `1.25x` scale) reverses the token-weighted `J` ordering in favor of closed-loop episodic reset (`+0.02616` vs. `+0.02151` across all `1,024` items, `30/32` chains, 95% CI `[+0.00361, +0.00568]`; `+0.02269` vs. `+0.01903` on `704` non-story items, `23/32` chains; unweighted per-item mean `B - L` on all answers is `+0.02571` vs. `+0.02720`).
 
 ### Strengths & Engineering Guarantees
 * **Zero LM backpropagation at deployment:** Both `apply_static_shift()` and `steer()` modify weights without differentiating through the language model (Stage 1 controller training in `train_controller.py` uses offline teacher gradients, followed by forward-only Stage 2 RL).
-* **Bit-exact reset & transactional rollback:** `.reset()` restores FP32 master weights to `W_0`, live inference weights to BF16-rounded `W_0`, and controller state to zero. `from_pretrained()` enforces SHA-256 and anchor checks, and both `steer()` and `apply_static_shift()` roll back bit-for-bit on any mid-call error.
+* **Bit-exact reset & transactional rollback:** `.reset()` restores all `84` steered FP32 master matrices to `W_0`, BF16-rounded live inference matrices (held in FP32 containers) to initial state, history buffers to zero, and controller state to zero (non-target embeddings and RMSNorm weights are never touched by steering). `from_pretrained()` enforces SHA-256 checks on registered controller/shift files and verifies anchor presence, and both `steer()` and `apply_static_shift()` roll back bit-for-bit on any mid-call error.
 
 ### Limits & Empirical Trade-offs
-* **Per-query closed-loop updates are not required for the primary gain:** Because the controller learns a largely input-invariant modulation pattern across all `84` matrices (restricting the static shift to `V/O` drops `J` to `+0.00748`), pre-merging the calibrated static shift gives slightly higher mean utility at zero per-query latency.
-* **Comparison with online backpropagation:** Small-step `Utility-matched Online SGD` (`lr=0.00143`) achieves comparable 4-set utility (`J = +0.01781`) at `24x` smaller weight displacement (`D = 0.00160` vs. `0.03909`) and `52.38%` Set-4 valid option-letter rate (`200.2 ms` for `8` steps). Large-step `Online SGD` (`lr=0.1`) and `Online AdamW` (`lr=1.78e-4`, carry-over `weight_decay=0.01`) achieve much larger cross-entropy drops (`J = +0.25` / `+0.30`) at severe formatting cost (`5.67%` / `1.62%` Set-1 valid option-letter rate on the fixed `463`-item panel).
-* **Task-dependent horizon & spectral collapse under carry-over:** Single-step local updates from the `288`-parameter elementwise network have full numerical rank (`506–512` across matrices; `64` per head block). Under unreset carry-over, `V/O` displacement energy progressively concentrates into the leading singular component (`60.0%` at Set 1 → `67.3%` at Set 4 → `78.6%` at Set 16): non-`TimeTravel` items turn negative by Set 4 (`-0.01009`), fixed-`463` valid option-letter rate drops to `37.74%`, and `8–16` unreset sets homogenize hidden states until `.reset()` is called.
-* **No novel relational fact memorization:** On `24` counterbalanced fictional country–capital pairs, direct binary recall is `50.0%` (`0/48` assignment-reversal flips) for both pre-RL calibrated imitation and RL controllers (`>99.6%` pair-invariant displacement energy).
+* **Static merging captures full-sequence utility, while mask ranking depends on target span:** Restricting the Episode-1 static shift to `V/O` drops `J` by `~20%` unscaled (`+0.00937 -> +0.00748`; `~14.4%` when displacement-matched to `D = 0.01095`), showing utility across multiple projection roles. Static merging preserves full-sequence mean utility at zero per-query cost, whereas closed-loop warm-up shows higher exploratory token-weighted `J` on answer spans.
+* **Comparison with online backpropagation:** Small-step `Utility-matched Online SGD` (`lr=0.00143`) achieves `J = +0.01277` under episodic reset (Holm `p = 0.00154` vs. closed-loop RL) and `J = +0.01781` under 4-set carry-over (Holm `p = 0.0740` vs. RL `+0.01520`) at `24.5x` smaller weight displacement (`D = 0.00160` vs. `0.03909`) and `52.38%` Set-4 valid option-letter rate (`200.2 ms` for `8` steps in baseline timing). Large-step `Online SGD` (`lr=0.1`) and `Online AdamW` (`lr=1.78e-4`, carry-over `weight_decay=0.01`) achieve much larger cross-entropy drops (`J = +0.25` / `+0.30`) at severe initial formatting cost (`5.67%` / `1.62%` Set-1 valid option-letter rate on the fixed `463`-item panel).
+* **Task-dependent horizon & spectral collapse under carry-over:** First-step displacements from the `288`-parameter elementwise network have **near-full numerical rank** (`506–512` across `336` matrix evaluations, `195/336` at `512`, median `512`; `64` per head block) while already showing `60.8%` `V/O` top-1 singular energy concentration. From Set 1 onward (`60.0%`, effective rank `9.03`), unreset carry-over concentrates `V/O` top-1 energy to `67.3%` (`6.74`) at Set 4 and `78.6%` (`2.70`) at Set 16: non-`TimeTravel` items turn negative by Set 4 (`-0.01009`), fixed-`463` valid option-letter rate drops to `37.74%`, and `8–16` unreset sets homogenize hidden states until `.reset()` is called. Removing Set-4 leading `V/O` directions reduces Set-16 **excess cross-entropy over base** by `95.2%` (`95.24%` on `48` items; `95.17%` on all `1,024` items).
+* **No novel relational fact memorization on this benchmark:** On `24` counterbalanced fictional country–capital pairs, direct binary recall is `50.0%` (`0/48` assignment-reversal flips) for both pre-RL calibrated imitation and RL controllers (`99.67%–99.80%` pair-invariant displacement energy).
 
 ---
 
@@ -74,7 +75,7 @@ lm = SteeredLM.from_pretrained(
 prompt = "Emma packed an umbrella because dark clouds covered the sky. When the rain started,"
 print("[OFF]   ", lm.generate(prompt, max_new_tokens=48))
 
-# Option A (Recommended): 0-ms per-query Calibrated Static Shift (one-time ~1.4 ms merge)
+# Option A (Recommended for 0 ms per-query cost): One-time verified static merge (~120.5 ms API / ~1.41 ms GPU fold)
 try:
     sres = lm.apply_static_shift()  # loads verified posthoc_rl_ep1 at calibrated scale=1.25
     print(f"[STATIC] D={sres.relative_displacement:.6f} |", lm.generate(prompt, max_new_tokens=48))
@@ -105,10 +106,14 @@ finally:
   * `"posthoc_imitation"` — Post-hoc Stage 1 imitation + 512-window gain calibration
   * `"cotrained_rl_seed1"` / `"cotrained_rl_seed2"` / `"cotrained_rl_seed3"` — Co-trained alongside `500M` pretraining + Stage 2 RL (`3` seeds)
   * `"cotrained_imitation"` — Co-trained Stage 1 imitation + 512-window gain calibration
-* To distill a `0 ms` static shift from any loaded or newly trained controller across calibration chains:
+* To distill a static shift (`0 ms/query` once applied) from a loaded or newly trained controller across calibration chains (pass explicit disjoint `validation_chains` and tune `scale` on held-out calibration data rather than reusing `1.25` uncalibrated):
   ```python
-  delta = lm.distill_static_shift([chain_1, chain_2, chain_3], sets=1)
-  lm.apply_static_shift(delta, scale=1.25)
+  delta = lm.distill_static_shift(
+      [warm_chain_1, warm_chain_2, warm_chain_3],
+      sets=1,
+      validation_chains=[val_chain_1, val_chain_2, val_chain_3],
+  )
+  lm.apply_static_shift(delta, scale=1.0)  # sweep scale (e.g. 0.75, 1.0, 1.25) on calibration split
   ```
 
 ### 5. Train a Controller & Run Regression Tests
